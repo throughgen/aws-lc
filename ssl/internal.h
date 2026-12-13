@@ -249,6 +249,152 @@ class Array {
   size_t size_ = 0;
 };
 
+// InplaceVector<T, N> is a fixed-capacity vector stored inline.
+template <typename T, size_t N>
+class InplaceVector {
+ public:
+  InplaceVector() = default;
+  InplaceVector(const InplaceVector &other) { *this = other; }
+  InplaceVector(InplaceVector &&other) { *this = std::move(other); }
+  ~InplaceVector() { clear(); }
+
+  InplaceVector &operator=(const InplaceVector &other) {
+    if (this != &other) {
+      clear();
+      for (size_t i = 0; i < other.size_; i++) {
+        PushBack(other[i]);
+      }
+    }
+    return *this;
+  }
+
+  InplaceVector &operator=(InplaceVector &&other) {
+    if (this != &other) {
+      clear();
+      for (size_t i = 0; i < other.size_; i++) {
+        PushBack(std::move(other[i]));
+      }
+      other.clear();
+    }
+    return *this;
+  }
+
+  const T *data() const { return reinterpret_cast<const T *>(storage_); }
+  T *data() { return reinterpret_cast<T *>(storage_); }
+  size_t size() const { return size_; }
+  bool empty() const { return size_ == 0; }
+  size_t capacity() const { return N; }
+
+  const T &operator[](size_t i) const {
+    BSSL_CHECK(i < size_);
+    return data()[i];
+  }
+  T &operator[](size_t i) {
+    BSSL_CHECK(i < size_);
+    return data()[i];
+  }
+
+  T *begin() { return data(); }
+  const T *begin() const { return data(); }
+  T *end() { return data() + size_; }
+  const T *end() const { return data() + size_; }
+
+  void clear() {
+    for (size_t i = 0; i < size_; i++) {
+      data()[i].~T();
+    }
+    size_ = 0;
+  }
+
+  bool TryPushBack(T val) {
+    if (size_ >= N) {
+      return false;
+    }
+    new (&data()[size_]) T(std::move(val));
+    size_++;
+    return true;
+  }
+
+  void PushBack(T val) { BSSL_CHECK(TryPushBack(std::move(val))); }
+
+  bool TryCopyFrom(Span<const T> in) {
+    if (in.size() > N) {
+      return false;
+    }
+    clear();
+    for (size_t i = 0; i < in.size(); i++) {
+      new (&data()[i]) T(in[i]);
+    }
+    size_ = in.size();
+    return true;
+  }
+
+  void CopyFrom(Span<const T> in) { BSSL_CHECK(TryCopyFrom(in)); }
+
+  template <typename Pred>
+  void EraseIf(Pred pred) {
+    size_t write_idx = 0;
+    for (size_t read_idx = 0; read_idx < size_; read_idx++) {
+      if (!pred(data()[read_idx])) {
+        if (write_idx != read_idx) {
+          data()[write_idx] = std::move(data()[read_idx]);
+        }
+        write_idx++;
+      }
+    }
+    for (size_t i = write_idx; i < size_; i++) {
+      data()[i].~T();
+    }
+    size_ = write_idx;
+  }
+
+ private:
+  alignas(T) uint8_t storage_[sizeof(T) * N];
+  size_t size_ = 0;
+};
+
+// An MRUQueue maintains a queue of up to `N` objects of type `T`. If the queue
+// is at capacity, adding to the queue pops the least recently added element.
+template <typename T, size_t N>
+class MRUQueue {
+ public:
+  static constexpr bool kAllowUniquePtr = true;
+
+  MRUQueue() = default;
+  MRUQueue(const MRUQueue &other) = delete;
+  MRUQueue &operator=(const MRUQueue &other) = delete;
+
+  bool empty() const { return size() == 0; }
+  size_t size() const { return storage_.size(); }
+
+  T &operator[](size_t i) {
+    BSSL_CHECK(i < size());
+    return storage_[(start_ + i) % N];
+  }
+  const T &operator[](size_t i) const {
+    return (*const_cast<MRUQueue *>(this))[i];
+  }
+
+  void Clear() {
+    storage_.clear();
+    start_ = 0;
+  }
+
+  void PushBack(T t) {
+    if (storage_.size() < N) {
+      assert(start_ == 0);
+      storage_.PushBack(std::move(t));
+    } else {
+      (*this)[0] = std::move(t);
+      start_ = (start_ + 1) % N;
+    }
+  }
+
+ private:
+  InplaceVector<T, N> storage_;
+  size_t start_ = 0;
+};
+
 // GrowableArray<T> is an array that owns elements of |T|, backed by an
 // Array<T>. When necessary, pushing will automatically trigger a resize.
 //
@@ -671,7 +817,7 @@ const SSL_CIPHER *ssl_choose_tls13_cipher(
 // buffer and running hash.
 class SSLTranscript {
  public:
-  SSLTranscript();
+  explicit SSLTranscript(bool is_dtls);
   ~SSLTranscript();
 
   SSLTranscript(SSLTranscript &&other) = default;
@@ -734,10 +880,17 @@ class SSLTranscript {
                       bool from_server) const;
 
  private:
+  bool HashBuffer(EVP_MD_CTX *ctx, const EVP_MD *digest) const;
+  bool AddToBufferOrHash(Span<const uint8_t> in);
+
   // buffer_, if non-null, contains the handshake transcript.
   UniquePtr<BUF_MEM> buffer_;
   // hash, if initialized with an |EVP_MD|, maintains the handshake hash.
   ScopedEVP_MD_CTX hash_;
+  // version_ is the normalized protocol version, set by InitHash.
+  uint16_t version_ = 0;
+  // is_dtls_ is true if this is a DTLS transcript.
+  bool is_dtls_ = false;
 };
 
 // tls1_prf computes the PRF function for |ssl|. It fills |out|, using |secret|
@@ -805,6 +958,10 @@ class SSLAEADContext {
 
   // MaxOverhead returns the maximum overhead of calling |Seal|.
   size_t MaxOverhead() const;
+
+  // MaxSealInputLen returns the maximum plaintext length that will fit in a
+  // ciphertext of length |max_out|.
+  size_t MaxSealInputLen(size_t max_out) const;
 
   // SuffixLen calculates the suffix length written by |SealScatter| and writes
   // it to |*out_suffix_len|. It returns true on success and false on error.
@@ -900,19 +1057,102 @@ class SSLAEADContext {
 
 // DTLS replay bitmap.
 
-// DTLS1_BITMAP maintains a sliding window of 64 sequence numbers to detect
-// replayed packets. It should be initialized by zeroing every field.
-struct DTLS1_BITMAP {
-  // map is a bitset of sequence numbers that have been seen. Bit i corresponds
-  // to |max_seq_num - i|.
-  std::bitset<256> map;
-  // max_seq_num is the largest sequence number seen so far as a 64-bit
-  // integer.
-  uint64_t max_seq_num = 0;
+// DTLSReplayBitmap maintains a sliding window of sequence numbers to detect
+// replayed packets.
+class DTLSReplayBitmap {
+ public:
+  bool ShouldDiscard(uint64_t seqnum) const;
+  void Record(uint64_t seqnum);
+  uint64_t max_seq_num() const { return max_seq_num_; }
+
+ private:
+  std::bitset<256> map_;
+  uint64_t max_seq_num_ = 0;
 };
+
+// reconstruct_seqnum takes the low order bits of a record sequence number from
+// the wire and reconstructs the full sequence number (RFC 9147 section 4.2.2).
+uint64_t reconstruct_seqnum(uint16_t wire_seq, uint64_t seq_mask,
+                            uint64_t max_valid_seqnum);
 
 
 // Record layer.
+
+class DTLSRecordNumber {
+ public:
+  static constexpr uint64_t kMaxSequence = (uint64_t{1} << 48) - 1;
+
+  DTLSRecordNumber() = default;
+  DTLSRecordNumber(uint16_t epoch, uint64_t sequence) {
+    BSSL_CHECK(sequence <= kMaxSequence);
+    combined_ = (uint64_t{epoch} << 48) | sequence;
+  }
+
+  static DTLSRecordNumber FromCombined(uint64_t combined) {
+    return DTLSRecordNumber(combined);
+  }
+
+  bool operator==(DTLSRecordNumber r) const {
+    return combined() == r.combined();
+  }
+  bool operator!=(DTLSRecordNumber r) const { return !((*this) == r); }
+  bool operator<(DTLSRecordNumber r) const { return combined() < r.combined(); }
+
+  uint64_t combined() const { return combined_; }
+  uint16_t epoch() const { return combined_ >> 48; }
+  uint64_t sequence() const { return combined_ & kMaxSequence; }
+
+  bool HasNext() const { return sequence() < kMaxSequence; }
+  DTLSRecordNumber Next() const {
+    BSSL_CHECK(HasNext());
+    return DTLSRecordNumber::FromCombined(combined_ + 1);
+  }
+
+ private:
+  explicit DTLSRecordNumber(uint64_t combined) : combined_(combined) {}
+
+  uint64_t combined_ = 0;
+};
+
+class RecordNumberEncrypter {
+ public:
+  static constexpr bool kAllowUniquePtr = true;
+  static constexpr size_t kMaxKeySize = 32;
+
+  static UniquePtr<RecordNumberEncrypter> Create(
+      const SSL_CIPHER *cipher, Span<const uint8_t> traffic_secret);
+
+  virtual ~RecordNumberEncrypter() {}
+  HAS_VIRTUAL_DESTRUCTOR
+  virtual size_t KeySize() PURE_VIRTUAL
+  virtual bool SetKey(Span<const uint8_t> key) PURE_VIRTUAL
+  virtual bool GenerateMask(Span<uint8_t> out, Span<const uint8_t> sample)
+      PURE_VIRTUAL
+};
+
+struct DTLSReadEpoch {
+  static constexpr bool kAllowUniquePtr = true;
+
+  uint16_t epoch = 0;
+  UniquePtr<SSLAEADContext> aead;
+  UniquePtr<RecordNumberEncrypter> rn_encrypter;
+  DTLSReplayBitmap bitmap;
+  InplaceVector<uint8_t, SSL_MAX_MD_SIZE> traffic_secret;
+};
+
+struct DTLSWriteEpoch {
+  static constexpr bool kAllowUniquePtr = true;
+
+  uint16_t epoch() const { return next_record.epoch(); }
+
+  DTLSRecordNumber next_record;
+  UniquePtr<SSLAEADContext> aead;
+  UniquePtr<RecordNumberEncrypter> rn_encrypter;
+  InplaceVector<uint8_t, SSL_MAX_MD_SIZE> traffic_secret;
+};
+
+DTLSReadEpoch *dtls_get_read_epoch(const SSL *ssl, uint16_t epoch);
+DTLSWriteEpoch *dtls_get_write_epoch(const SSL *ssl, uint16_t epoch);
 
 // ssl_record_sequence_update increments the sequence number in |seq|. It
 // returns true on success and false on wraparound.
@@ -962,8 +1202,10 @@ enum ssl_open_record_t tls_open_record(SSL *ssl, uint8_t *out_type,
 
 // dtls_open_record implements |tls_open_record| for DTLS. It only returns
 // |ssl_open_record_partial| if |in| was empty and sets |*out_consumed| to
-// zero. The caller should read one packet and try again.
+// zero. The caller should read one packet and try again. On success,
+// |*out_number| is set to the record number of the record.
 enum ssl_open_record_t dtls_open_record(SSL *ssl, uint8_t *out_type,
+                                        DTLSRecordNumber *out_number,
                                         Span<uint8_t> *out,
                                         size_t *out_consumed,
                                         uint8_t *out_alert, Span<uint8_t> in);
@@ -994,26 +1236,29 @@ size_t ssl_seal_align_prefix_len(const SSL *ssl);
 bool tls_seal_record(SSL *ssl, uint8_t *out, size_t *out_len, size_t max_out,
                      uint8_t type, const uint8_t *in, size_t in_len);
 
-enum dtls1_use_epoch_t {
-  dtls1_use_previous_epoch,
-  dtls1_use_current_epoch,
-};
+// dtls_record_header_write_len returns the length of the record header that
+// will be written at |epoch|.
+size_t dtls_record_header_write_len(const SSL *ssl, uint16_t epoch);
 
 // dtls_max_seal_overhead returns the maximum overhead, in bytes, of sealing a
 // record.
-size_t dtls_max_seal_overhead(const SSL *ssl, enum dtls1_use_epoch_t use_epoch);
+size_t dtls_max_seal_overhead(const SSL *ssl, uint16_t epoch);
 
 // dtls_seal_prefix_len returns the number of bytes of prefix to reserve in
 // front of the plaintext when sealing a record in-place.
-size_t dtls_seal_prefix_len(const SSL *ssl, enum dtls1_use_epoch_t use_epoch);
+size_t dtls_seal_prefix_len(const SSL *ssl, uint16_t epoch);
 
-// dtls_seal_record implements |tls_seal_record| for DTLS. |use_epoch| selects
+// dtls_seal_max_input_len returns the maximum plaintext length that will fit
+// in a record of length |max_out| at |epoch|.
+size_t dtls_seal_max_input_len(const SSL *ssl, uint16_t epoch, size_t max_out);
+
+// dtls_seal_record implements |tls_seal_record| for DTLS. |epoch| selects
 // which epoch's cipher state to use. Unlike |tls_seal_record|, |in| and |out|
 // may alias but, if they do, |in| must be exactly |dtls_seal_prefix_len| bytes
 // ahead of |out|.
-bool dtls_seal_record(SSL *ssl, uint8_t *out, size_t *out_len, size_t max_out,
-                      uint8_t type, const uint8_t *in, size_t in_len,
-                      enum dtls1_use_epoch_t use_epoch);
+bool dtls_seal_record(SSL *ssl, DTLSRecordNumber *out_number, uint8_t *out,
+                      size_t *out_len, size_t max_out, uint8_t type,
+                      const uint8_t *in, size_t in_len, uint16_t epoch);
 
 // ssl_process_alert processes |in| as an alert and updates |ssl|'s shutdown
 // state. It returns one of |ssl_open_record_discard|, |ssl_open_record_error|,
@@ -1249,20 +1494,12 @@ bool dtls_has_unprocessed_handshake_data(const SSL *ssl);
 // tls_flush_pending_hs_data flushes any handshake plaintext data.
 bool tls_flush_pending_hs_data(SSL *ssl);
 
-struct DTLS_OUTGOING_MESSAGE {
-  DTLS_OUTGOING_MESSAGE() {}
-  DTLS_OUTGOING_MESSAGE(const DTLS_OUTGOING_MESSAGE &) = delete;
-  DTLS_OUTGOING_MESSAGE &operator=(const DTLS_OUTGOING_MESSAGE &) = delete;
-
-  void Clear();
-
-  Array<uint8_t> data;
-  uint16_t epoch = 0;
-  bool is_ccs = false;
-};
-
 // dtls_clear_outgoing_messages releases all buffered outgoing messages.
 void dtls_clear_outgoing_messages(SSL *ssl);
+
+// dtls_clear_unused_write_epochs releases all extra write epochs that are no
+// longer referenced by any unacknowledged outgoing messages.
+void dtls_clear_unused_write_epochs(SSL *ssl);
 
 
 // Callbacks.
@@ -1541,7 +1778,8 @@ bool tls13_finished_mac(SSL_HANDSHAKE *hs, uint8_t *out, size_t *out_len,
 // tls13_derive_session_psk calculates the PSK for this session based on the
 // resumption master secret and |nonce|. It returns true on success, and false
 // on failure.
-bool tls13_derive_session_psk(SSL_SESSION *session, Span<const uint8_t> nonce);
+bool tls13_derive_session_psk(SSL_SESSION *session, Span<const uint8_t> nonce,
+                              bool is_dtls);
 
 // tls13_write_psk_binder calculates the PSK binder value over |transcript| and
 // |msg|, and replaces the last bytes of |msg| with the resulting value. It
@@ -2183,6 +2421,10 @@ struct SSL_HANDSHAKE {
   // handshake.
   bool channel_id_negotiated : 1;
 
+  // received_hello_verify_request is true if a DTLS client received
+  // HelloVerifyRequest from the server.
+  bool received_hello_verify_request : 1;
+
   // client_version is the value sent or received in the ClientHello version.
   uint16_t client_version = 0;
 
@@ -2675,9 +2917,13 @@ struct SSL_PROTOCOL_METHOD {
   // add_change_cipher_spec adds a ChangeCipherSpec record to the pending
   // flight. It returns true on success and false on error.
   bool (*add_change_cipher_spec)(SSL *ssl);
-  // flush_flight flushes the pending flight to the transport. It returns one on
-  // success and <= 0 on error.
-  int (*flush_flight)(SSL *ssl);
+  // finish_flight marks the pending flight as finished and ready to send.
+  void (*finish_flight)(SSL *ssl);
+  // schedule_ack schedules a DTLS 1.3 ACK to be sent, without an ACK delay.
+  void (*schedule_ack)(SSL *ssl);
+  // flush flushes the pending flight and/or ACK to the transport. It returns
+  // one on success and <= 0 on error.
+  int (*flush)(SSL *ssl);
   // on_handshake_complete is called when the handshake is complete.
   void (*on_handshake_complete)(SSL *ssl);
   // set_read_state sets |ssl|'s read cipher state and level to |aead_ctx| and
@@ -3074,6 +3320,8 @@ struct SSL3_STATE {
 
 // lengths of messages
 #define DTLS1_RT_HEADER_LENGTH 13
+#define DTLS_PLAINTEXT_RECORD_HEADER_LENGTH 13
+#define DTLS1_3_RECORD_HEADER_WRITE_LENGTH 5
 
 #define DTLS1_HM_HEADER_LENGTH 12
 
@@ -3081,7 +3329,39 @@ struct SSL3_STATE {
 
 #define DTLS1_AL_HEADER_LENGTH 2
 
-struct hm_header_st {
+// DTLS1_MTU_TIMEOUTS is the number of timeouts before we reduce the MTU.
+#define DTLS1_MTU_TIMEOUTS 2
+// DTLS1_MAX_TIMEOUTS is the maximum number of retransmission timeouts.
+#define DTLS1_MAX_TIMEOUTS 12
+
+class DTLSMessageBitmap {
+ public:
+  struct Range {
+    Range() = default;
+    Range(size_t s, size_t e) : start(s), end(e) {}
+
+    size_t start = 0;
+    size_t end = 0;
+
+    bool empty() const { return start == end; }
+    size_t size() const { return end - start; }
+    bool operator==(const Range &r) const {
+      return start == r.start && end == r.end;
+    }
+    bool operator!=(const Range &r) const { return !(*this == r); }
+  };
+
+  bool Init(size_t num_bits);
+  void MarkRange(size_t start, size_t end);
+  Range NextUnmarkedRange(size_t start) const;
+  bool IsComplete() const { return bytes_.empty(); }
+
+ private:
+  Array<uint8_t> bytes_;
+  size_t first_unmarked_byte_ = 0;
+};
+
+struct DTLSHandshakeHeader {
   uint8_t type;
   uint32_t msg_len;
   uint16_t seq;
@@ -3089,33 +3369,101 @@ struct hm_header_st {
   uint32_t frag_len;
 };
 
-// An hm_fragment is an incoming DTLS message, possibly not yet assembled.
-struct hm_fragment {
+class DTLSIncomingMessage {
+ public:
   static constexpr bool kAllowUniquePtr = true;
 
-  hm_fragment() {}
-  hm_fragment(const hm_fragment &) = delete;
-  hm_fragment &operator=(const hm_fragment &) = delete;
+  explicit DTLSIncomingMessage(const DTLSHandshakeHeader &hdr);
 
-  ~hm_fragment();
+  uint8_t type() const { return type_; }
+  uint16_t seq() const { return seq_; }
+  size_t msg_len() const {
+    return is_reassembly_ ? (reassembly_buf_.msg.size() - DTLS1_HM_HEADER_LENGTH)
+                          : frag_list_.msg_len;
+  }
 
-  // type is the type of the message.
-  uint8_t type = 0;
-  // seq is the sequence number of this message.
-  uint16_t seq = 0;
-  // msg_len is the length of the message body.
-  uint32_t msg_len = 0;
-  // data is a pointer to the message, including message header. It has length
-  // |DTLS1_HM_HEADER_LENGTH| + |msg_len|.
-  uint8_t *data = nullptr;
-  // reassembly is a bitmask of |msg_len| bits corresponding to which parts of
-  // the message have been received. It is NULL if the message is complete.
-  uint8_t *reassembly = nullptr;
+  bool AddFragment(uint32_t offset, Span<const uint8_t> data);
+  bool IsComplete() const;
+  bool GetMessage(SSLMessage *out) const;
+
+ private:
+  struct FragmentList {
+    GrowableArray<uint8_t> fragments;
+    uint32_t msg_len = 0;
+  };
+
+  struct ReassemblyBuffer {
+    void AddFragment(uint32_t offset, Span<const uint8_t> data);
+    Array<uint8_t> msg;
+    DTLSMessageBitmap reassembly;
+  };
+
+  uint8_t type_;
+  uint16_t seq_;
+  bool is_reassembly_ = false;
+  FragmentList frag_list_;
+  ReassemblyBuffer reassembly_buf_;
+};
+
+struct DTLSOutgoingMessage {
+  size_t msg_len() const {
+    assert(!is_ccs);
+    assert(data.size() >= DTLS1_HM_HEADER_LENGTH);
+    return data.size() - DTLS1_HM_HEADER_LENGTH;
+  }
+
+  bool IsFullyAcked() const { return !is_ccs && acked.IsComplete(); }
+
+  Array<uint8_t> data;
+  uint16_t epoch = 0;
+  bool is_ccs = false;
+  DTLSMessageBitmap acked;
 };
 
 struct OPENSSL_timeval {
   uint64_t tv_sec;
   uint32_t tv_usec;
+};
+
+struct DTLSTimer {
+ public:
+  static constexpr uint64_t kNever = UINT64_MAX;
+
+  void StartMicroseconds(OPENSSL_timeval now, uint64_t microseconds);
+  void Stop();
+  bool IsExpired(OPENSSL_timeval now) const;
+  bool IsSet() const;
+  void UpdateDuration(uint64_t microseconds) { duration_ = microseconds; }
+  uint64_t MicrosecondsRemaining(OPENSSL_timeval now) const;
+
+ private:
+  uint64_t start_time_ = 0;
+  uint64_t duration_ = kNever;
+};
+
+#define DTLS_MAX_EXTRA_WRITE_EPOCHS 2
+#define DTLS_MAX_ACK_BUFFER 32
+
+struct DTLSSentRecord {
+  DTLSRecordNumber number;
+  uint8_t first_msg = 0;
+  uint8_t last_msg = 0;
+  uint32_t first_msg_start = 0;
+  uint32_t last_msg_end = 0;
+};
+
+enum class QueuedKeyUpdate {
+  kNone,
+  kUpdateNotRequested,
+  kUpdateRequested,
+};
+
+#define DTLS_PREV_READ_EPOCH_EXPIRE_SECONDS (4 * 60)
+
+struct DTLSPrevReadEpoch {
+  static constexpr bool kAllowUniquePtr = true;
+  DTLSReadEpoch epoch;
+  uint64_t expire = 0;
 };
 
 struct DTLS1_STATE {
@@ -3124,65 +3472,46 @@ struct DTLS1_STATE {
   DTLS1_STATE();
   ~DTLS1_STATE();
 
-  // has_change_cipher_spec is true if we have received a ChangeCipherSpec from
-  // the peer in this epoch.
+  bool Init();
+
   bool has_change_cipher_spec : 1;
-
-  // outgoing_messages_complete is true if |outgoing_messages| has been
-  // completed by an attempt to flush it. Future calls to |add_message| and
-  // |add_change_cipher_spec| will start a new flight.
   bool outgoing_messages_complete : 1;
-
-  // flight_has_reply is true if the current outgoing flight is complete and has
-  // processed at least one message. This is used to detect whether we or the
-  // peer sent the final flight.
   bool flight_has_reply : 1;
-
-  // The current data and handshake epoch.  This is initially undefined, and
-  // starts at zero once the initial handshake is completed.
-  uint16_t r_epoch = 0;
-  uint16_t w_epoch = 0;
-
-  // records being received in the current epoch
-  DTLS1_BITMAP bitmap;
+  bool handshake_write_overflow : 1;
+  bool handshake_read_overflow : 1;
+  bool sending_flight : 1;
+  bool sending_ack : 1;
+  bool pending_flush : 1;
+  QueuedKeyUpdate queued_key_update : 2;
 
   uint16_t handshake_write_seq = 0;
   uint16_t handshake_read_seq = 0;
 
-  // save last sequence number for retransmissions
-  uint8_t last_write_sequence[8] = {0};
-  UniquePtr<SSLAEADContext> last_aead_write_ctx;
+  DTLSReadEpoch read_epoch;
+  UniquePtr<DTLSReadEpoch> next_read_epoch;
+  UniquePtr<DTLSPrevReadEpoch> prev_read_epoch;
 
-  // incoming_messages is a ring buffer of incoming handshake messages that have
-  // yet to be processed. The front of the ring buffer is message number
-  // |handshake_read_seq|, at position |handshake_read_seq| %
-  // |SSL_MAX_HANDSHAKE_FLIGHT|.
-  UniquePtr<hm_fragment> incoming_messages[SSL_MAX_HANDSHAKE_FLIGHT];
+  DTLSWriteEpoch write_epoch;
+  InplaceVector<UniquePtr<DTLSWriteEpoch>, DTLS_MAX_EXTRA_WRITE_EPOCHS>
+      extra_write_epochs;
 
-  // outgoing_messages is the queue of outgoing messages from the last handshake
-  // flight.
-  DTLS_OUTGOING_MESSAGE outgoing_messages[SSL_MAX_HANDSHAKE_FLIGHT];
-  uint8_t outgoing_messages_len = 0;
+  UniquePtr<DTLSIncomingMessage> incoming_messages[SSL_MAX_HANDSHAKE_FLIGHT];
+  InplaceVector<DTLSOutgoingMessage, SSL_MAX_HANDSHAKE_FLIGHT>
+      outgoing_messages;
 
-  // outgoing_written is the number of outgoing messages that have been
-  // written.
+  UniquePtr<MRUQueue<DTLSSentRecord, DTLS_MAX_ACK_BUFFER>> sent_records;
+  MRUQueue<DTLSRecordNumber, DTLS_MAX_ACK_BUFFER> records_to_ack;
+
   uint8_t outgoing_written = 0;
-  // outgoing_offset is the number of bytes of the next outgoing message have
-  // been written.
   uint32_t outgoing_offset = 0;
 
-  unsigned mtu = 0;  // max DTLS packet size
-
-  // num_timeouts is the number of times the retransmit timer has fired since
-  // the last time it was reset.
+  unsigned mtu = 0;
   unsigned num_timeouts = 0;
 
-  // Indicates when the last handshake msg or heartbeat sent will
-  // timeout.
-  struct OPENSSL_timeval next_timeout = {0, 0};
+  DTLSTimer retransmit_timer;
+  DTLSTimer ack_timer;
 
-  // timeout_duration_ms is the timeout duration in milliseconds.
-  unsigned timeout_duration_ms = 0;
+  uint32_t timeout_duration_ms = 0;
 };
 
 // An ALPSConfig is a pair of ALPN protocol and settings value to use with ALPS.
@@ -3509,7 +3838,9 @@ bool dtls1_init_message(const SSL *ssl, CBB *cbb, CBB *body, uint8_t type);
 bool dtls1_finish_message(const SSL *ssl, CBB *cbb, Array<uint8_t> *out_msg);
 bool dtls1_add_message(SSL *ssl, Array<uint8_t> msg);
 bool dtls1_add_change_cipher_spec(SSL *ssl);
-int dtls1_flush_flight(SSL *ssl);
+void dtls1_finish_flight(SSL *ssl);
+void dtls1_schedule_ack(SSL *ssl);
+int dtls1_flush(SSL *ssl);
 
 // ssl_add_message_cbb finishes the handshake message in |cbb| and adds it to
 // the pending flight. It returns true on success and false on error.
@@ -3532,16 +3863,18 @@ int dtls1_write_app_data(SSL *ssl, bool *out_needs_handshake,
 // dtls1_write_record sends a record. It returns one on success and <= 0 on
 // error.
 int dtls1_write_record(SSL *ssl, int type, Span<const uint8_t> in,
-                       enum dtls1_use_epoch_t use_epoch);
+                       uint16_t epoch);
 
-int dtls1_retransmit_outgoing_messages(SSL *ssl);
-bool dtls1_parse_fragment(CBS *cbs, struct hm_header_st *out_hdr,
+ssl_open_record_t dtls1_process_ack(SSL *ssl, uint8_t *out_alert,
+                                    DTLSRecordNumber ack_record_number,
+                                    Span<const uint8_t> data);
+bool dtls1_process_handshake_fragments(SSL *ssl, uint8_t *out_alert,
+                                       DTLSRecordNumber record_number,
+                                       Span<const uint8_t> record);
+bool dtls1_parse_fragment(CBS *cbs, DTLSHandshakeHeader *out_hdr,
                           CBS *out_body);
-bool dtls1_check_timeout_num(SSL *ssl);
 
-void dtls1_start_timer(SSL *ssl);
 void dtls1_stop_timer(SSL *ssl);
-bool dtls1_is_timer_expired(SSL *ssl);
 unsigned int dtls1_min_mtu(void);
 
 bool dtls1_new(SSL *ssl);

@@ -3141,4 +3141,203 @@ TEST(SSLVersionTest, InternalBufferAllocationLimits) {
   EXPECT_FALSE(buffer.EnsureCap(5, SIZE_MAX));
 }
 
+static bool SetTestCertAndKey(SSL_CTX *ctx) {
+  bssl::UniquePtr<X509> cert = GetTestCertificate();
+  bssl::UniquePtr<EVP_PKEY> key = GetTestKey();
+  return cert && key && SSL_CTX_use_certificate(ctx, cert.get()) &&
+         SSL_CTX_use_PrivateKey(ctx, key.get());
+}
+
+static void ExchangeDTLSAppData(SSL *a, SSL *b, const char *msg) {
+  size_t len = strlen(msg);
+  ASSERT_EQ(static_cast<int>(len), SSL_write(a, msg, static_cast<int>(len)));
+  char buf[64] = {0};
+  int ret = SSL_read(b, buf, sizeof(buf));
+  ASSERT_EQ(static_cast<int>(len), ret);
+  EXPECT_EQ(std::string(buf, ret), std::string(msg));
+}
+
+TEST(DTLS13Test, BasicHandshakeAndAppData) {
+  bssl::UniquePtr<SSL_CTX> client_ctx(SSL_CTX_new(DTLS_method()));
+  bssl::UniquePtr<SSL_CTX> server_ctx(SSL_CTX_new(DTLS_method()));
+  ASSERT_TRUE(client_ctx && server_ctx);
+  ASSERT_TRUE(SetTestCertAndKey(server_ctx.get()));
+  ASSERT_TRUE(SSL_CTX_set_min_proto_version(client_ctx.get(), DTLS1_3_VERSION));
+  ASSERT_TRUE(SSL_CTX_set_max_proto_version(client_ctx.get(), DTLS1_3_VERSION));
+  ASSERT_TRUE(SSL_CTX_set_min_proto_version(server_ctx.get(), DTLS1_3_VERSION));
+  ASSERT_TRUE(SSL_CTX_set_max_proto_version(server_ctx.get(), DTLS1_3_VERSION));
+
+  bssl::UniquePtr<SSL> client, server;
+  ASSERT_TRUE(ConnectClientAndServer(&client, &server, client_ctx.get(),
+                                     server_ctx.get()));
+  EXPECT_EQ(SSL_version(client.get()), DTLS1_3_VERSION);
+  EXPECT_EQ(SSL_version(server.get()), DTLS1_3_VERSION);
+  EXPECT_STREQ(SSL_get_version(client.get()), "DTLSv1.3");
+  EXPECT_STREQ(SSL_get_version(server.get()), "DTLSv1.3");
+
+  ASSERT_NO_FATAL_FAILURE(
+      ExchangeDTLSAppData(client.get(), server.get(), "hello dtls13 server"));
+  ASSERT_NO_FATAL_FAILURE(
+      ExchangeDTLSAppData(server.get(), client.get(), "hello dtls13 client"));
+}
+
+TEST(DTLS13Test, X25519MLKEM768) {
+  bssl::UniquePtr<SSL_CTX> client_ctx(SSL_CTX_new(DTLS_method()));
+  bssl::UniquePtr<SSL_CTX> server_ctx(SSL_CTX_new(DTLS_method()));
+  ASSERT_TRUE(client_ctx && server_ctx);
+  ASSERT_TRUE(SetTestCertAndKey(server_ctx.get()));
+  ASSERT_TRUE(SSL_CTX_set_min_proto_version(client_ctx.get(), DTLS1_3_VERSION));
+  ASSERT_TRUE(SSL_CTX_set_max_proto_version(client_ctx.get(), DTLS1_3_VERSION));
+  ASSERT_TRUE(SSL_CTX_set_min_proto_version(server_ctx.get(), DTLS1_3_VERSION));
+  ASSERT_TRUE(SSL_CTX_set_max_proto_version(server_ctx.get(), DTLS1_3_VERSION));
+  ASSERT_TRUE(SSL_CTX_set1_groups_list(client_ctx.get(), "X25519MLKEM768"));
+  ASSERT_TRUE(SSL_CTX_set1_groups_list(server_ctx.get(), "X25519MLKEM768"));
+
+  bssl::UniquePtr<SSL> client, server;
+  ASSERT_TRUE(ConnectClientAndServer(&client, &server, client_ctx.get(),
+                                     server_ctx.get()));
+  EXPECT_EQ(SSL_version(client.get()), DTLS1_3_VERSION);
+  EXPECT_EQ(SSL_get_group_id(client.get()), SSL_GROUP_X25519_MLKEM768);
+  EXPECT_EQ(SSL_get_group_id(server.get()), SSL_GROUP_X25519_MLKEM768);
+
+  ASSERT_NO_FATAL_FAILURE(
+      ExchangeDTLSAppData(client.get(), server.get(), "pqc dtls13 c->s"));
+  ASSERT_NO_FATAL_FAILURE(
+      ExchangeDTLSAppData(server.get(), client.get(), "pqc dtls13 s->c"));
+}
+
+TEST(DTLS13Test, SmallMTUFragmentationWithX25519MLKEM768) {
+  bssl::UniquePtr<SSL_CTX> client_ctx(SSL_CTX_new(DTLS_method()));
+  bssl::UniquePtr<SSL_CTX> server_ctx(SSL_CTX_new(DTLS_method()));
+  ASSERT_TRUE(client_ctx && server_ctx);
+  ASSERT_TRUE(SetTestCertAndKey(server_ctx.get()));
+  ASSERT_TRUE(SSL_CTX_set_min_proto_version(client_ctx.get(), DTLS1_3_VERSION));
+  ASSERT_TRUE(SSL_CTX_set_max_proto_version(client_ctx.get(), DTLS1_3_VERSION));
+  ASSERT_TRUE(SSL_CTX_set_min_proto_version(server_ctx.get(), DTLS1_3_VERSION));
+  ASSERT_TRUE(SSL_CTX_set_max_proto_version(server_ctx.get(), DTLS1_3_VERSION));
+  ASSERT_TRUE(SSL_CTX_set1_groups_list(client_ctx.get(), "X25519MLKEM768"));
+  ASSERT_TRUE(SSL_CTX_set1_groups_list(server_ctx.get(), "X25519MLKEM768"));
+
+  bssl::UniquePtr<SSL> client, server;
+  ASSERT_TRUE(CreateClientAndServer(&client, &server, client_ctx.get(),
+                                    server_ctx.get()));
+  SSL_set_options(client.get(), SSL_OP_NO_QUERY_MTU);
+  SSL_set_options(server.get(), SSL_OP_NO_QUERY_MTU);
+  ASSERT_TRUE(SSL_set_mtu(client.get(), 300));
+  ASSERT_TRUE(SSL_set_mtu(server.get(), 300));
+
+  ASSERT_TRUE(CompleteHandshakes(client.get(), server.get()));
+  EXPECT_EQ(SSL_version(client.get()), DTLS1_3_VERSION);
+  EXPECT_EQ(SSL_get_group_id(client.get()), SSL_GROUP_X25519_MLKEM768);
+  ASSERT_NO_FATAL_FAILURE(
+      ExchangeDTLSAppData(client.get(), server.get(), "fragmented pqc"));
+}
+
+TEST(DTLS13Test, SRTPNegotiationAndKeyExport) {
+  bssl::UniquePtr<SSL_CTX> client_ctx(SSL_CTX_new(DTLS_method()));
+  bssl::UniquePtr<SSL_CTX> server_ctx(SSL_CTX_new(DTLS_method()));
+  ASSERT_TRUE(client_ctx && server_ctx);
+  ASSERT_TRUE(SetTestCertAndKey(server_ctx.get()));
+  ASSERT_TRUE(SSL_CTX_set_min_proto_version(client_ctx.get(), DTLS1_3_VERSION));
+  ASSERT_TRUE(SSL_CTX_set_max_proto_version(client_ctx.get(), DTLS1_3_VERSION));
+  ASSERT_TRUE(SSL_CTX_set_min_proto_version(server_ctx.get(), DTLS1_3_VERSION));
+  ASSERT_TRUE(SSL_CTX_set_max_proto_version(server_ctx.get(), DTLS1_3_VERSION));
+  ASSERT_TRUE(SSL_CTX_set1_groups_list(client_ctx.get(), "X25519MLKEM768"));
+  ASSERT_TRUE(SSL_CTX_set1_groups_list(server_ctx.get(), "X25519MLKEM768"));
+  ASSERT_EQ(0, SSL_CTX_set_tlsext_use_srtp(
+                   client_ctx.get(),
+                   "SRTP_AEAD_AES_128_GCM:SRTP_AES128_CM_SHA1_80"));
+  ASSERT_EQ(0, SSL_CTX_set_tlsext_use_srtp(
+                   server_ctx.get(),
+                   "SRTP_AEAD_AES_128_GCM:SRTP_AES128_CM_SHA1_80"));
+
+  bssl::UniquePtr<SSL> client, server;
+  ASSERT_TRUE(ConnectClientAndServer(&client, &server, client_ctx.get(),
+                                     server_ctx.get()));
+  EXPECT_EQ(SSL_version(client.get()), DTLS1_3_VERSION);
+  EXPECT_EQ(SSL_get_group_id(client.get()), SSL_GROUP_X25519_MLKEM768);
+
+  const SRTP_PROTECTION_PROFILE *client_prof =
+      SSL_get_selected_srtp_profile(client.get());
+  const SRTP_PROTECTION_PROFILE *server_prof =
+      SSL_get_selected_srtp_profile(server.get());
+  ASSERT_TRUE(client_prof && server_prof);
+  EXPECT_EQ(client_prof->id,
+            static_cast<unsigned long>(SRTP_AEAD_AES_128_GCM));
+  EXPECT_EQ(server_prof->id,
+            static_cast<unsigned long>(SRTP_AEAD_AES_128_GCM));
+
+  uint8_t client_key[60] = {0}, server_key[60] = {0};
+  static const char kLabel[] = "EXTRACTOR-dtls_srtp";
+  ASSERT_EQ(1, SSL_export_keying_material(client.get(), client_key,
+                                          sizeof(client_key), kLabel,
+                                          sizeof(kLabel) - 1, nullptr, 0, 0));
+  ASSERT_EQ(1, SSL_export_keying_material(server.get(), server_key,
+                                          sizeof(server_key), kLabel,
+                                          sizeof(kLabel) - 1, nullptr, 0, 0));
+  EXPECT_EQ(Bytes(client_key), Bytes(server_key));
+}
+
+TEST(DTLS13Test, KeyUpdate) {
+  bssl::UniquePtr<SSL_CTX> client_ctx(SSL_CTX_new(DTLS_method()));
+  bssl::UniquePtr<SSL_CTX> server_ctx(SSL_CTX_new(DTLS_method()));
+  ASSERT_TRUE(client_ctx && server_ctx);
+  ASSERT_TRUE(SetTestCertAndKey(server_ctx.get()));
+  ASSERT_TRUE(SSL_CTX_set_min_proto_version(client_ctx.get(), DTLS1_3_VERSION));
+  ASSERT_TRUE(SSL_CTX_set_max_proto_version(client_ctx.get(), DTLS1_3_VERSION));
+  ASSERT_TRUE(SSL_CTX_set_min_proto_version(server_ctx.get(), DTLS1_3_VERSION));
+  ASSERT_TRUE(SSL_CTX_set_max_proto_version(server_ctx.get(), DTLS1_3_VERSION));
+
+  bssl::UniquePtr<SSL> client, server;
+  ASSERT_TRUE(ConnectClientAndServer(&client, &server, client_ctx.get(),
+                                     server_ctx.get()));
+  ASSERT_NO_FATAL_FAILURE(
+      ExchangeDTLSAppData(client.get(), server.get(), "before key update"));
+
+  // Initiate KeyUpdate on client.
+  ASSERT_TRUE(SSL_key_update(client.get(), SSL_KEY_UPDATE_REQUESTED));
+  ASSERT_NO_FATAL_FAILURE(
+      ExchangeDTLSAppData(client.get(), server.get(), "during key update"));
+  // Server reads KeyUpdate, rotates read epoch, queues response KeyUpdate.
+  // Flush server's response KeyUpdate and ACK by writing app data.
+  ASSERT_NO_FATAL_FAILURE(
+      ExchangeDTLSAppData(server.get(), client.get(), "after key update"));
+  ASSERT_NO_FATAL_FAILURE(
+      ExchangeDTLSAppData(client.get(), server.get(), "post key update c->s"));
+}
+
+TEST(DTLS13Test, SessionResumption) {
+  bssl::UniquePtr<SSL_CTX> client_ctx(SSL_CTX_new(DTLS_method()));
+  bssl::UniquePtr<SSL_CTX> server_ctx(SSL_CTX_new(DTLS_method()));
+  ASSERT_TRUE(client_ctx && server_ctx);
+  ASSERT_TRUE(SetTestCertAndKey(server_ctx.get()));
+  ASSERT_TRUE(SSL_CTX_set_min_proto_version(client_ctx.get(), DTLS1_3_VERSION));
+  ASSERT_TRUE(SSL_CTX_set_max_proto_version(client_ctx.get(), DTLS1_3_VERSION));
+  ASSERT_TRUE(SSL_CTX_set_min_proto_version(server_ctx.get(), DTLS1_3_VERSION));
+  ASSERT_TRUE(SSL_CTX_set_max_proto_version(server_ctx.get(), DTLS1_3_VERSION));
+
+  g_last_session = nullptr;
+  SSL_CTX_set_session_cache_mode(client_ctx.get(), SSL_SESS_CACHE_CLIENT);
+  SSL_CTX_sess_set_new_cb(client_ctx.get(), SaveLastSession);
+
+  bssl::UniquePtr<SSL> client, server;
+  ASSERT_TRUE(ConnectClientAndServer(&client, &server, client_ctx.get(),
+                                     server_ctx.get()));
+  ASSERT_NO_FATAL_FAILURE(
+      ExchangeDTLSAppData(server.get(), client.get(), "trigger ticket read"));
+  ASSERT_TRUE(g_last_session);
+  bssl::UniquePtr<SSL_SESSION> session = std::move(g_last_session);
+
+  bssl::UniquePtr<SSL> client2, server2;
+  ClientConfig config;
+  config.session = session.get();
+  ASSERT_TRUE(ConnectClientAndServer(&client2, &server2, client_ctx.get(),
+                                     server_ctx.get(), config));
+  EXPECT_EQ(SSL_version(client2.get()), DTLS1_3_VERSION);
+  EXPECT_TRUE(SSL_session_reused(client2.get()));
+  EXPECT_TRUE(SSL_session_reused(server2.get()));
+  ASSERT_NO_FATAL_FAILURE(
+      ExchangeDTLSAppData(client2.get(), server2.get(), "resumed dtls13"));
+}
+
 BSSL_NAMESPACE_END

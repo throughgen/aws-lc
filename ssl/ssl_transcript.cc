@@ -11,6 +11,7 @@
 #include <openssl/ssl.h>
 
 #include <openssl/buf.h>
+#include <openssl/bytestring.h>
 #include <openssl/digest.h>
 #include <openssl/err.h>
 
@@ -19,7 +20,7 @@
 
 BSSL_NAMESPACE_BEGIN
 
-SSLTranscript::SSLTranscript() {}
+SSLTranscript::SSLTranscript(bool is_dtls) : is_dtls_(is_dtls) {}
 
 SSLTranscript::~SSLTranscript() {}
 
@@ -34,13 +35,45 @@ bool SSLTranscript::Init() {
 }
 
 bool SSLTranscript::InitHash(uint16_t version, const SSL_CIPHER *cipher) {
+  version_ = version;
   const EVP_MD *md = ssl_get_handshake_digest(version, cipher);
   if (Digest() == md) {
     // No need to re-hash the buffer.
     return true;
   }
-  return EVP_DigestInit_ex(hash_.get(), md, nullptr) &&
-         EVP_DigestUpdate(hash_.get(), buffer_->data, buffer_->length);
+  if (!HashBuffer(hash_.get(), md)) {
+    return false;
+  }
+  if (is_dtls_ && version_ >= TLS1_3_VERSION) {
+    // In DTLS 1.3, prior to InitHash, the buffered ClientHello has the 12-byte
+    // DTLS header; after InitHash, Update writes the 4-byte TLS 1.3 header.
+    // Free the buffer so it cannot be misused with mixed header formats.
+    FreeBuffer();
+  }
+  return true;
+}
+
+bool SSLTranscript::HashBuffer(EVP_MD_CTX *ctx, const EVP_MD *digest) const {
+  if (!EVP_DigestInit_ex(ctx, digest, nullptr)) {
+    return false;
+  }
+  if (!is_dtls_ || version_ < TLS1_3_VERSION) {
+    return EVP_DigestUpdate(ctx, buffer_->data, buffer_->length);
+  }
+  if (buffer_->length == 0) {
+    return true;
+  }
+  // In DTLS 1.3, omit message_seq (2), fragment_offset (3), fragment_length (3)
+  // from the buffered DTLSHandshake ClientHello (RFC 9147 section 5.2).
+  CBS buf, header;
+  CBS_init(&buf, reinterpret_cast<uint8_t *>(buffer_->data), buffer_->length);
+  if (!CBS_get_bytes(&buf, &header, 4) ||
+      !CBS_skip(&buf, 8) ||
+      !EVP_DigestUpdate(ctx, CBS_data(&header), CBS_len(&header)) ||
+      !EVP_DigestUpdate(ctx, CBS_data(&buf), CBS_len(&buf))) {
+    return false;
+  }
+  return true;
 }
 
 void SSLTranscript::FreeBuffer() {
@@ -68,8 +101,8 @@ bool SSLTranscript::UpdateForHelloRetryRequest() {
   const uint8_t header[4] = {SSL3_MT_MESSAGE_HASH, 0, 0,
                              static_cast<uint8_t>(hash_len)};
   if (!EVP_DigestInit_ex(hash_.get(), Digest(), nullptr) ||
-      !Update(header) ||
-      !Update(MakeConstSpan(old_hash, hash_len))) {
+      !AddToBufferOrHash(header) ||
+      !AddToBufferOrHash(MakeConstSpan(old_hash, hash_len))) {
     return false;
   }
   return true;
@@ -84,8 +117,7 @@ bool SSLTranscript::CopyToHashContext(EVP_MD_CTX *ctx,
   }
 
   if (buffer_) {
-    return EVP_DigestInit_ex(ctx, digest, nullptr) &&
-           EVP_DigestUpdate(ctx, buffer_->data, buffer_->length);
+    return HashBuffer(ctx, digest);
   }
 
   OPENSSL_PUT_ERROR(SSL, ERR_R_INTERNAL_ERROR);
@@ -93,6 +125,22 @@ bool SSLTranscript::CopyToHashContext(EVP_MD_CTX *ctx,
 }
 
 bool SSLTranscript::Update(Span<const uint8_t> in) {
+  if (!is_dtls_ || version_ < TLS1_3_VERSION) {
+    return AddToBufferOrHash(in);
+  }
+  if (in.size() < DTLS1_HM_HEADER_LENGTH) {
+    return false;
+  }
+  // Omit the 8 DTLS-specific header bytes (message_seq, fragment_offset,
+  // fragment_length) for DTLS 1.3 transcript hashing (RFC 9147 section 5.2).
+  if (!AddToBufferOrHash(in.subspan(0, 4)) ||
+      !AddToBufferOrHash(in.subspan(DTLS1_HM_HEADER_LENGTH))) {
+    return false;
+  }
+  return true;
+}
+
+bool SSLTranscript::AddToBufferOrHash(Span<const uint8_t> in) {
   // Depending on the state of the handshake, either the handshake buffer may be
   // active, the rolling hash, or both.
   if (buffer_ &&
