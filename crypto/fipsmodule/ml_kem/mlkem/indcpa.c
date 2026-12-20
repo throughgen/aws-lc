@@ -242,8 +242,36 @@ void mlk_gen_matrix(mlk_polymat *a, const uint8_t seed[MLKEM_SYMBYTES],
   }
 
 #if !defined(MLK_CONFIG_SERIAL_FIPS202_ONLY)
+  i = 0;
+#if defined(KECCAK1600_AVX512_ASM) && defined(OPENSSL_X86_64) && MLKEM_K >= 3
+  if (CRYPTO_is_AVX512_capable())
+  {
+    for (; i < (MLKEM_K * MLKEM_K / 8) * 8; i += 8)
+    {
+      mlk_poly *vecs[8];
+      uint8_t xy[8][2];
+      for (j = 0; j < 8; j++)
+      {
+        uint8_t x = (uint8_t)((i + j) / MLKEM_K);
+        uint8_t y = (uint8_t)((i + j) % MLKEM_K);
+        vecs[j] = &a->vec[x].vec[y];
+        if (transposed)
+        {
+          xy[j][0] = x;
+          xy[j][1] = y;
+        }
+        else
+        {
+          xy[j][0] = y;
+          xy[j][1] = x;
+        }
+      }
+      mlk_poly_rej_uniform_x8(vecs, seed, xy);
+    }
+  }
+#endif
   /* Sample 4 matrix entries a time. */
-  for (i = 0; i < (MLKEM_K * MLKEM_K / 4) * 4; i += 4)
+  for (; i < (MLKEM_K * MLKEM_K / 4) * 4; i += 4)
   {
     for (j = 0; j < 4; j++)
     {
@@ -375,6 +403,17 @@ __contract__(
                             &e->vec[0], &e->vec[1], /* and two elements of e */
                             seed, 0, 1, 2, 3);
 #elif MLKEM_K == 3
+#if defined(KECCAK1600_AVX512_ASM) && defined(OPENSSL_X86_64)
+  if (CRYPTO_is_AVX512_capable())
+  {
+    mlk_poly *vecs[8] = {&pv->vec[0], &pv->vec[1], &pv->vec[2],
+                         &e->vec[0],  &e->vec[1],  &e->vec[2],
+                         NULL,        NULL};
+    const uint8_t nonces[8] = {0, 1, 2, 3, 4, 5, 0xFF, 0xFF};
+    mlk_poly_getnoise_eta2_8x(vecs, seed, nonces);
+    return;
+  }
+#endif
   /*
    * Only the first three output buffers are needed, so we pass NULL as
    * the fourth parameter, and 0xFF as its dummy nonce.
@@ -385,6 +424,16 @@ __contract__(
   mlk_poly_getnoise_eta1_4x(&e->vec[0], &e->vec[1], &e->vec[2], NULL, seed, 3,
                             4, 5, 0xFF);
 #elif MLKEM_K == 4
+#if defined(KECCAK1600_AVX512_ASM) && defined(OPENSSL_X86_64)
+  if (CRYPTO_is_AVX512_capable())
+  {
+    mlk_poly *vecs[8] = {&pv->vec[0], &pv->vec[1], &pv->vec[2], &pv->vec[3],
+                         &e->vec[0],  &e->vec[1],  &e->vec[2],  &e->vec[3]};
+    const uint8_t nonces[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    mlk_poly_getnoise_eta2_8x(vecs, seed, nonces);
+    return;
+  }
+#endif
   mlk_poly_getnoise_eta1_4x(&pv->vec[0], &pv->vec[1], &pv->vec[2], &pv->vec[3],
                             seed, 0, 1, 2, 3);
   mlk_poly_getnoise_eta1_4x(&e->vec[0], &e->vec[1], &e->vec[2], &e->vec[3],
@@ -427,6 +476,17 @@ __contract__(
                                &ep->vec[1], coins, 0, 1, 2, 3);
   mlk_poly_getnoise_eta2(epp, coins, 4);
 #elif MLKEM_K == 3
+#if defined(KECCAK1600_AVX512_ASM) && defined(OPENSSL_X86_64)
+  if (CRYPTO_is_AVX512_capable())
+  {
+    mlk_poly *vecs[8] = {&sp->vec[0], &sp->vec[1], &sp->vec[2],
+                         &ep->vec[0], &ep->vec[1], &ep->vec[2],
+                         epp,         NULL};
+    const uint8_t nonces[8] = {0, 1, 2, 3, 4, 5, 6, 0xFF};
+    mlk_poly_getnoise_eta2_8x(vecs, coins, nonces);
+    return;
+  }
+#endif
   /*
    * In this call, only the first three output buffers are needed,
    * so we pass NULL as the fourth parameter, and 0xFF as its dummy nonce.
@@ -437,6 +497,17 @@ __contract__(
   mlk_poly_getnoise_eta2_4x(&ep->vec[0], &ep->vec[1], &ep->vec[2], epp, coins,
                             3, 4, 5, 6);
 #elif MLKEM_K == 4
+#if defined(KECCAK1600_AVX512_ASM) && defined(OPENSSL_X86_64)
+  if (CRYPTO_is_AVX512_capable())
+  {
+    mlk_poly *vecs[8] = {&sp->vec[0], &sp->vec[1], &sp->vec[2], &sp->vec[3],
+                         &ep->vec[0], &ep->vec[1], &ep->vec[2], &ep->vec[3]};
+    const uint8_t nonces[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    mlk_poly_getnoise_eta2_8x(vecs, coins, nonces);
+    mlk_poly_getnoise_eta2(epp, coins, 8);
+    return;
+  }
+#endif
   mlk_poly_getnoise_eta1_4x(&sp->vec[0], &sp->vec[1], &sp->vec[2], &sp->vec[3],
                             coins, 0, 1, 2, 3);
   mlk_poly_getnoise_eta2_4x(&ep->vec[0], &ep->vec[1], &ep->vec[2], &ep->vec[3],

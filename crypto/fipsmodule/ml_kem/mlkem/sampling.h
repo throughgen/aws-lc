@@ -88,6 +88,20 @@ __contract__(
   ensures(array_bound(vec1->coeffs, 0, MLKEM_N, 0, MLKEM_Q))
   ensures(array_bound(vec2->coeffs, 0, MLKEM_N, 0, MLKEM_Q))
   ensures(array_bound(vec3->coeffs, 0, MLKEM_N, 0, MLKEM_Q)));
+
+#if defined(KECCAK1600_AVX512_ASM) && defined(OPENSSL_X86_64)
+#define mlk_poly_rej_uniform_x8 MLK_NAMESPACE(poly_rej_uniform_x8)
+MLK_INTERNAL_API
+void mlk_poly_rej_uniform_x8(mlk_poly *vecs[8],
+                             const uint8_t seed[MLKEM_SYMBYTES],
+                             const uint8_t xy[8][2]);
+
+#define mlk_poly_getnoise_eta2_8x MLK_NAMESPACE(poly_getnoise_eta2_8x)
+MLK_INTERNAL_API
+void mlk_poly_getnoise_eta2_8x(mlk_poly *vecs[8],
+                               const uint8_t seed[MLKEM_SYMBYTES],
+                               const uint8_t nonces[8]);
+#endif
 #endif /* !MLK_CONFIG_SERIAL_FIPS202_ONLY */
 
 #define mlk_poly_rej_uniform MLK_NAMESPACE(poly_rej_uniform)

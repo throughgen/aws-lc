@@ -292,6 +292,11 @@ if((((ARCH STREQUAL "x86_64") AND NOT MY_ASSEMBLER_IS_TOO_OLD_FOR_ADX_AVX2) OR
                 ${S2N_BIGNUM_DIR}/curve25519/curve25519_x25519base.S
                 ${S2N_BIGNUM_DIR}/curve25519/curve25519_x25519base_alt.S
     )
+    if(NOT MY_ASSEMBLER_IS_TOO_OLD_FOR_512AVX)
+      list(APPEND BCM_ASM_SOURCES
+                  sha/asm/keccak1600-x86_64-avx512.S
+      )
+    endif()
   elseif(ARCH STREQUAL "aarch64")
     # byte-level interface for aarch64 s2n-bignum x25519 are in
     # files with "byte" tags, but ed25519 is not, neither are they byte-level...
