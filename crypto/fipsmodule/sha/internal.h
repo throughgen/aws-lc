@@ -347,6 +347,23 @@ void sha512_block_data_order_nohw(uint64_t state[8], const uint8_t *data,
 #define KECCAK1600_ASM
 #define KECCAK1600_S2N_BIGNUM_ASM
 #include "../../../third_party/s2n-bignum/s2n-bignum_aws-lc.h"
+#if !defined(MY_ASSEMBLER_IS_TOO_OLD_FOR_512AVX)
+#define KECCAK1600_AVX512_ASM
+void sha3_keccak4_f1600_avx512(uint64_t a[100], const uint64_t rc[24]);
+void sha3_keccak8_f1600_squeezeblocks_avx512(uint64_t state[25][8],
+                                             uint8_t *out[8], size_t nblocks,
+                                             const uint64_t rc[24]);
+void sha3_keccak8_f1600_squeeze128_avx512(uint64_t state[25][8],
+                                          uint8_t *out[8],
+                                          const uint64_t rc[24]);
+void SHAKE128_x8_Init_Absorb34_avx512(uint64_t state[25][8],
+                                      const uint8_t seed[32],
+                                      const uint8_t xy[8][2]);
+void SHAKE128_x8_Squeezeblocks_avx512(uint64_t state[25][8], uint8_t *out[8],
+                                      size_t nblocks);
+void SHAKE256_x8_128_avx512(const uint8_t seed[32], const uint8_t nonces[8],
+                            uint8_t *out[8]);
+#endif
 #endif
 #endif
 #endif

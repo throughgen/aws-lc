@@ -686,8 +686,14 @@ static void MessageCallback(int is_write, int version, int content_type,
   }
 
   if (content_type == SSL3_RT_HEADER) {
-    if (len !=
-        (config->is_dtls ? DTLS1_RT_HEADER_LENGTH : SSL3_RT_HEADER_LENGTH)) {
+    if (config->is_dtls) {
+      if (len > DTLS1_RT_HEADER_LENGTH) {
+        fprintf(stderr, "DTLS record header is too long: %zu.\n", len);
+        state->msg_callback_ok = false;
+      }
+      return;
+    }
+    if (len != SSL3_RT_HEADER_LENGTH) {
       fprintf(stderr, "Incorrect length for record header: %zu.\n", len);
       state->msg_callback_ok = false;
     }
@@ -759,6 +765,10 @@ static void MessageCallback(int is_write, int version, int content_type,
       char text[16];
       snprintf(text, sizeof(text), "alert %d %d\n", buf_u8[0], buf_u8[1]);
       state->msg_callback_text += text;
+      return;
+
+    case SSL3_RT_ACK:
+      state->msg_callback_text += "ack\n";
       return;
 
     default:

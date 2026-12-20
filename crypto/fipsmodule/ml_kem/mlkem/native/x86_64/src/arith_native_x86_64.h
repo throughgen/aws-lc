@@ -33,6 +33,17 @@ __contract__(
     ensures(array_bound(r, 0, (unsigned) return_value, 0, MLKEM_Q))
 );
 
+#if !defined(MY_ASSEMBLER_IS_TOO_OLD_FOR_512AVX)
+#define mlk_rej_uniform_avx512_asm MLK_NAMESPACE(rej_uniform_avx512_asm)
+MLK_MUST_CHECK_RETURN_VALUE MLK_SYSV_ABI
+uint64_t mlk_rej_uniform_avx512_asm(int16_t *r, const uint8_t *buf,
+                                    unsigned buflen);
+#endif
+
+#define mlk_poly_cbd2_avx2_asm MLK_NAMESPACE(poly_cbd2_avx2_asm)
+MLK_SYSV_ABI
+void mlk_poly_cbd2_avx2_asm(int16_t *r, const uint8_t *buf);
+
 #define mlk_ntt_avx2_asm MLK_NAMESPACE(ntt_avx2_asm)
 MLK_SYSV_ABI
 void mlk_ntt_avx2_asm(int16_t *r, const int16_t *qdata)

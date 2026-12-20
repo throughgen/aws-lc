@@ -213,6 +213,79 @@ void mlk_poly_rej_uniform_x4(mlk_poly *vec0, mlk_poly *vec1, mlk_poly *vec2,
    * @[FIPS203, Section 3.3, Destruction of intermediate values] */
   mlk_zeroize(buf, sizeof(buf));
 }
+
+#if defined(KECCAK1600_AVX512_ASM) && defined(OPENSSL_X86_64)
+MLK_INTERNAL_API
+void mlk_poly_rej_uniform_x8(mlk_poly *vecs[8],
+                             const uint8_t seed[MLKEM_SYMBYTES],
+                             const uint8_t xy[8][2])
+{
+  alignas(64) uint64_t state[25][8];
+  MLK_ALIGN uint8_t buf[8][MLK_ALIGN_UP(MLKEM_GEN_MATRIX_NBLOCKS * MLK_XOF_RATE)];
+  uint8_t *out[8];
+  unsigned ctr[8];
+  unsigned i;
+
+  for (i = 0; i < 8; i++)
+  {
+    out[i] = buf[i];
+  }
+
+  SHAKE128_x8_Init_Absorb34_avx512(state, seed, xy);
+  SHAKE128_x8_Squeezeblocks_avx512(state, out, MLKEM_GEN_MATRIX_NBLOCKS);
+
+  for (i = 0; i < 8; i++)
+  {
+    ctr[i] = mlk_rej_uniform(vecs[i]->coeffs, MLKEM_N, 0, buf[i],
+                             MLKEM_GEN_MATRIX_NBLOCKS * MLK_XOF_RATE);
+  }
+
+  while (ctr[0] < MLKEM_N || ctr[1] < MLKEM_N || ctr[2] < MLKEM_N ||
+         ctr[3] < MLKEM_N || ctr[4] < MLKEM_N || ctr[5] < MLKEM_N ||
+         ctr[6] < MLKEM_N || ctr[7] < MLKEM_N)
+  {
+    SHAKE128_x8_Squeezeblocks_avx512(state, out, 1);
+    for (i = 0; i < 8; i++)
+    {
+      if (ctr[i] < MLKEM_N)
+      {
+        ctr[i] = mlk_rej_uniform(vecs[i]->coeffs, MLKEM_N, ctr[i], buf[i],
+                                 MLK_XOF_RATE);
+      }
+    }
+  }
+
+  mlk_zeroize(state, sizeof(state));
+  mlk_zeroize(buf, sizeof(buf));
+}
+
+MLK_INTERNAL_API
+void mlk_poly_getnoise_eta2_8x(mlk_poly *vecs[8],
+                               const uint8_t seed[MLKEM_SYMBYTES],
+                               const uint8_t nonces[8])
+{
+  MLK_ALIGN uint8_t buf[8][2 * MLKEM_N / 4];
+  uint8_t *out[8];
+  unsigned i;
+
+  for (i = 0; i < 8; i++)
+  {
+    out[i] = buf[i];
+  }
+
+  SHAKE256_x8_128_avx512(seed, nonces, out);
+
+  for (i = 0; i < 8; i++)
+  {
+    if (vecs[i] != NULL)
+    {
+      mlk_poly_cbd2(vecs[i], buf[i]);
+    }
+  }
+
+  mlk_zeroize(buf, sizeof(buf));
+}
+#endif
 #endif /* !MLK_CONFIG_SERIAL_FIPS202_ONLY */
 
 MLK_INTERNAL_API
@@ -276,6 +349,12 @@ static uint32_t mlk_load32_littleendian(const uint8_t x[4])
 MLK_INTERNAL_API
 void mlk_poly_cbd2(mlk_poly *r, const uint8_t buf[2 * MLKEM_N / 4])
 {
+#if defined(MLK_USE_NATIVE_POLY_CBD2)
+  if (mlk_poly_cbd2_native(r->coeffs, buf) == MLK_NATIVE_FUNC_SUCCESS)
+  {
+    return;
+  }
+#endif
   unsigned i;
   for (i = 0; i < MLKEM_N / 8; i++)
   __loop__(

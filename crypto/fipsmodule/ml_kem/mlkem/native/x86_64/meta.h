@@ -12,6 +12,7 @@
 
 #define MLK_USE_NATIVE_NTT_CUSTOM_ORDER
 #define MLK_USE_NATIVE_REJ_UNIFORM
+#define MLK_USE_NATIVE_POLY_CBD2
 #define MLK_USE_NATIVE_NTT
 #define MLK_USE_NATIVE_INTT
 #define MLK_USE_NATIVE_POLY_REDUCE
@@ -48,12 +49,31 @@ static MLK_INLINE int mlk_rej_uniform_native(int16_t *r, unsigned len,
                                              const uint8_t *buf,
                                              unsigned buflen)
 {
+#if !defined(MY_ASSEMBLER_IS_TOO_OLD_FOR_512AVX)
+  if (len == MLKEM_N && (buflen % 24 == 0) &&
+      CRYPTO_is_AVX512_capable() && CRYPTO_is_VBMI2_capable())
+  {
+    return (int)mlk_rej_uniform_avx512_asm(r, buf, buflen);
+  }
+#endif
   if (!mlk_sys_check_capability(MLK_SYS_CAP_X86_64_AVX2) || len != MLKEM_N ||
       buflen % 12 != 0)
   {
     return MLK_NATIVE_FUNC_FALLBACK;
   }
   return (int)mlk_rej_uniform_avx2_asm(r, buf, buflen, mlk_rej_uniform_table);
+}
+
+MLK_MUST_CHECK_RETURN_VALUE
+static MLK_INLINE int mlk_poly_cbd2_native(int16_t r[MLKEM_N],
+                                           const uint8_t buf[2 * MLKEM_N / 4])
+{
+  if (!mlk_sys_check_capability(MLK_SYS_CAP_X86_64_AVX2))
+  {
+    return MLK_NATIVE_FUNC_FALLBACK;
+  }
+  mlk_poly_cbd2_avx2_asm(r, buf);
+  return MLK_NATIVE_FUNC_SUCCESS;
 }
 
 MLK_MUST_CHECK_RETURN_VALUE

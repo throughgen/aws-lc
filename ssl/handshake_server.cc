@@ -664,6 +664,22 @@ static enum ssl_hs_wait_t do_read_client_hello_after_ech(SSL_HANDSHAKE *hs) {
     return ssl_hs_error;
   }
 
+  // The legacy cookie must be empty in DTLS 1.3 (RFC 9147 section 5.1).
+  if (SSL_is_dtls(ssl) && ssl_protocol_version(ssl) >= TLS1_3_VERSION) {
+    CBS ch_cbs, random_cbs, session_id_cbs, cookie_cbs;
+    uint16_t legacy_version;
+    CBS_init(&ch_cbs, client_hello.client_hello, client_hello.client_hello_len);
+    if (!CBS_get_u16(&ch_cbs, &legacy_version) ||
+        !CBS_get_bytes(&ch_cbs, &random_cbs, SSL3_RANDOM_SIZE) ||
+        !CBS_get_u8_length_prefixed(&ch_cbs, &session_id_cbs) ||
+        !CBS_get_u8_length_prefixed(&ch_cbs, &cookie_cbs) ||
+        CBS_len(&cookie_cbs) != 0) {
+      OPENSSL_PUT_ERROR(SSL, SSL_R_DECODE_ERROR);
+      ssl_send_alert(ssl, SSL3_AL_FATAL, SSL_AD_ILLEGAL_PARAMETER);
+      return ssl_hs_error;
+    }
+  }
+
   // TLS extensions.
   if (!ssl_parse_clienthello_tlsext(hs, &client_hello)) {
     OPENSSL_PUT_ERROR(SSL, SSL_R_PARSE_TLSEXT);

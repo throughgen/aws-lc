@@ -938,6 +938,15 @@ static int ssl_read_impl(SSL *ssl) {
       return -1;
     }
 
+    // If a read triggered a DTLS ACK or retransmit, resolve that before reading
+    // more.
+    if (SSL_is_dtls(ssl)) {
+      int ret = ssl->method->flush(ssl);
+      if (ret <= 0) {
+        return ret;
+      }
+    }
+
     // Complete the current handshake, if any. False Start will cause
     // |SSL_do_handshake| to return mid-handshake, so this may require multiple
     // iterations.
@@ -3314,9 +3323,15 @@ void SSL_set_renegotiate_mode(SSL *ssl, enum ssl_renegotiate_mode_t mode) {
 
 int SSL_get_ivs(const SSL *ssl, const uint8_t **out_read_iv,
                 const uint8_t **out_write_iv, size_t *out_iv_len) {
+  const SSLAEADContext *read_ctx = SSL_is_dtls(ssl)
+                                       ? ssl->d1->read_epoch.aead.get()
+                                       : ssl->s3->aead_read_ctx.get();
+  const SSLAEADContext *write_ctx = SSL_is_dtls(ssl)
+                                        ? ssl->d1->write_epoch.aead.get()
+                                        : ssl->s3->aead_write_ctx.get();
   size_t write_iv_len;
-  if (!ssl->s3->aead_read_ctx->GetIV(out_read_iv, out_iv_len) ||
-      !ssl->s3->aead_write_ctx->GetIV(out_write_iv, &write_iv_len) ||
+  if (!read_ctx->GetIV(out_read_iv, out_iv_len) ||
+      !write_ctx->GetIV(out_write_iv, &write_iv_len) ||
       *out_iv_len != write_iv_len) {
     return 0;
   }
@@ -3325,22 +3340,19 @@ int SSL_get_ivs(const SSL *ssl, const uint8_t **out_read_iv,
 }
 
 uint64_t SSL_get_read_sequence(const SSL *ssl) {
-  // TODO(davidben): Internally represent sequence numbers as uint64_t.
   if (SSL_is_dtls(ssl)) {
-    // max_seq_num already includes the epoch.
-    assert(ssl->d1->r_epoch == (ssl->d1->bitmap.max_seq_num >> 48));
-    return ssl->d1->bitmap.max_seq_num;
+    const DTLSReadEpoch *read_epoch = &ssl->d1->read_epoch;
+    return DTLSRecordNumber(read_epoch->epoch, read_epoch->bitmap.max_seq_num())
+        .combined();
   }
   return CRYPTO_load_u64_be(ssl->s3->read_sequence);
 }
 
 uint64_t SSL_get_write_sequence(const SSL *ssl) {
-  uint64_t ret = CRYPTO_load_u64_be(ssl->s3->write_sequence);
   if (SSL_is_dtls(ssl)) {
-    assert((ret >> 48) == 0);
-    ret |= ((uint64_t)ssl->d1->w_epoch) << 48;
+    return ssl->d1->write_epoch.next_record.combined();
   }
-  return ret;
+  return CRYPTO_load_u64_be(ssl->s3->write_sequence);
 }
 
 uint16_t SSL_get_peer_signature_algorithm(const SSL *ssl) {

@@ -250,12 +250,7 @@ static void KeccakF1600_XORBytes(uint64_t A[KECCAK1600_ROWS][KECCAK1600_ROWS], c
     size_t w = len / 8;
 
     for (size_t i = 0; i < w; i++) {
-        uint64_t Ai = (uint64_t)inp[0]       | (uint64_t)inp[1] << 8  |
-                      (uint64_t)inp[2] << 16 | (uint64_t)inp[3] << 24 |
-                      (uint64_t)inp[4] << 32 | (uint64_t)inp[5] << 40 |
-                      (uint64_t)inp[6] << 48 | (uint64_t)inp[7] << 56;
-        inp += 8;
-        A_flat[i] ^= Ai;
+        A_flat[i] ^= CRYPTO_load_u64_le(inp + i * 8);
     }
 }
 
@@ -277,8 +272,11 @@ size_t Keccak1600_Absorb(uint64_t A[KECCAK1600_ROWS][KECCAK1600_ROWS], const uin
 // This function operates on up to block_size bytes (a single block). For extracting
 // more data, the state must be processed again through KeccakF1600 (see Keccak1600_Squeeze).
 static void KeccakF1600_ExtractBytes(uint64_t A[KECCAK1600_ROWS][KECCAK1600_ROWS], uint8_t *out, size_t len) {
-    uint64_t *A_flat = (uint64_t *)A;
     assert(len <= SHA3_MAX_BLOCKSIZE);
+#if defined(OPENSSL_LITTLE_ENDIAN)
+    OPENSSL_memcpy(out, A, len);
+#else
+    uint64_t *A_flat = (uint64_t *)A;
     size_t i = 0;
 
     while (len != 0) {
@@ -304,6 +302,7 @@ static void KeccakF1600_ExtractBytes(uint64_t A[KECCAK1600_ROWS][KECCAK1600_ROWS
         len -= 8;
         i++;
     }
+#endif
 }
 
 void Keccak1600_Squeeze(uint64_t A[KECCAK1600_ROWS][KECCAK1600_ROWS], uint8_t *out, size_t len, size_t r, int padded) {
@@ -446,6 +445,13 @@ static void Keccak1600_x4(uint64_t A[4][KECCAK1600_ROWS][KECCAK1600_ROWS]) {
 #endif
 #endif
 
+#if defined(KECCAK1600_AVX512_ASM) && defined(OPENSSL_X86_64)
+    if (CRYPTO_is_AVX512_capable()) {
+        sha3_keccak4_f1600_avx512((uint64_t *)A, iotas);
+        return;
+    }
+#endif
+
 #if defined(KECCAK1600_S2N_BIGNUM_ASM) && defined(OPENSSL_X86_64)
     if (CRYPTO_is_AVX2_capable()) {
         sha3_keccak4_f1600_alt((uint64_t *)A, iotas, keccak_rho8, keccak_rho56);
@@ -523,3 +529,45 @@ void Keccak1600_Squeezeblocks_x4(uint64_t A[4][KECCAK1600_ROWS][KECCAK1600_ROWS]
         num_blocks--;
     }
 }
+
+#if defined(KECCAK1600_AVX512_ASM) && defined(OPENSSL_X86_64)
+void SHAKE128_x8_Init_Absorb34_avx512(uint64_t state[25][8],
+                                      const uint8_t seed[32],
+                                      const uint8_t xy[8][2]) {
+    OPENSSL_memset(state, 0, sizeof(uint64_t) * 25 * 8);
+    for (size_t k = 0; k < 4; k++) {
+        uint64_t w = CRYPTO_load_u64_le(seed + 8 * k);
+        for (size_t i = 0; i < 8; i++) {
+            state[k][i] = w;
+        }
+    }
+    for (size_t i = 0; i < 8; i++) {
+        state[4][i] = (uint64_t)xy[i][0] | ((uint64_t)xy[i][1] << 8) |
+                      ((uint64_t)0x1f << 16);
+        state[20][i] = UINT64_C(0x8000000000000000);
+    }
+}
+
+void SHAKE128_x8_Squeezeblocks_avx512(uint64_t state[25][8], uint8_t *out[8],
+                                      size_t nblocks) {
+    sha3_keccak8_f1600_squeezeblocks_avx512(state, out, nblocks, iotas);
+}
+
+void SHAKE256_x8_128_avx512(const uint8_t seed[32], const uint8_t nonces[8],
+                            uint8_t *out[8]) {
+    alignas(64) uint64_t state[25][8];
+    OPENSSL_memset(state, 0, sizeof(state));
+    for (size_t k = 0; k < 4; k++) {
+        uint64_t w = CRYPTO_load_u64_le(seed + 8 * k);
+        for (size_t i = 0; i < 8; i++) {
+            state[k][i] = w;
+        }
+    }
+    for (size_t i = 0; i < 8; i++) {
+        state[4][i] = (uint64_t)nonces[i] | ((uint64_t)0x1f << 8);
+        state[16][i] = UINT64_C(0x8000000000000000);
+    }
+    sha3_keccak8_f1600_squeeze128_avx512(state, out, iotas);
+    OPENSSL_cleanse(state, sizeof(state));
+}
+#endif
